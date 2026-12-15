@@ -18,8 +18,10 @@ moving left-to-right and then down.
   badge for the reasoning setting; more bars means less deliberation. A
   lightning bolt appears only when Codex's 1.5x Fast service tier is enabled
   for that task. Cursor chats show a small `>` terminal badge instead.
-- Red key: the agent needs user input.
-- Green key: the agent is done.
+- A red key means the agent needs input. Cursor keys blink red along with
+  the chassis when Cursor reports that a chat needs attention or has an error.
+- Green means done. Cursor completions stay green while unread. Once read,
+  they turn gray three minutes after the last recorded activity.
 - A newly completed green key keeps a light-blue square outline until it is
   opened for the first time. The outline eases through a four-second
   sinusoidal pulse with 81 brightness levels.
@@ -28,20 +30,18 @@ moving left-to-right and then down.
   The small label beneath it shows the numeric reset date. Its ring is cyan
   normally, amber below 40%, and red at 20% or lower.
 - Press a key to open that task. Codex tasks open through their
-  `codex://threads/<id>` deep link. Cursor chats are brought forward through
-  UI automation: an existing chat tab is selected when visible; otherwise the
-  Agents Window is opened and that chat is clicked there (including chats from
-  other workspaces). If Cursor is not running, it is launched and the Agents
-  Window path is retried.
+  `codex://threads/<id>` deep link. AgentDeck looks for the Cursor chat by
+  title in the sidebar, open tabs, or Agents window. A failed open leaves the
+  chat on the deck.
 - Press the lower-left round button to spawn a new agent in whichever IDE was
   selected most recently. The selection follows the foreground window
   (ChatGPT or Cursor) and deck presses, persists in `last-ide.txt`, and
   defaults to Codex. A new Cursor agent is created with Cursor's own
   New Agent control.
 - Press the center round button to start native voice input in the most
-  recently selected IDE. For Codex that is Dictate / Transcribe and send. For
-  Cursor that is Start voice input / Send voice input (with Ctrl+M as a
-  fallback). Press again to finish and send.
+  recently selected IDE. Press again to finish and send. In Cursor, AgentDeck
+  uses the submit button beside Stop recording, which may say Send, Queue,
+  or Steer. A normal draft's Send button alone never triggers submission.
 - Press the lower-right round button to archive the active chat in the most
   recently selected IDE. For Codex it archives the viewed/selected thread. For
   Cursor it archives the last opened Cursor chat (via Cursor's UI when
@@ -63,12 +63,15 @@ moving left-to-right and then down.
   solving, solid green when every visible task is done, and dim navy otherwise.
 - Key-display brightness is set to the device maximum.
 
-The bridge reads only local state: Codex threads under `%USERPROFILE%\.codex`
-and Cursor chat headers from
-`%APPDATA%\Cursor\User\globalStorage\state.vscdb` (read-only). A Cursor chat
-counts as working while its conversation checkpoint keeps advancing without a
-completed status, needs attention while it has blocking pending actions, and
-is done once completed or unread.
+AgentDeck reads Codex threads under `%USERPROFILE%\.codex` and Cursor metadata
+from `%APPDATA%\Cursor\User\globalStorage\state.vscdb`. Status checks are read-only.
+
+AgentDeck checks Cursor's sidebar once a second through Windows UI Automation.
+It matches unique chat titles, including rows scrolled out of view. If the
+sidebar is unavailable or the title is ambiguous, it falls back to local
+run timestamps, checkpoints, pending actions, and pending plans. A live
+sidebar match can restore a chat that an older AgentDeck version hid after
+a failed open without changing Cursor's database.
 
 Only tasks updated within the last 24 hours are shown; unused cubes stay blank.
 The M18 provides 14 task cubes plus its usage meter. The XL provides 21 task

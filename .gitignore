@@ -6,5 +6,6 @@ last-ide.txt
 agent-deck-mobile.json
 calendar-feed-url.txt
 agent-deck-private.json
+dismissed-cursor-chats.json
 dist/
 

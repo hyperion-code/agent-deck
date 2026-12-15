@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import closing
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
@@ -30,6 +31,8 @@ from icalendar import Calendar
 from PIL import Image, ImageDraw, ImageFont
 import recurring_ical_events
 
+import cursor_ui
+
 
 APP_DIR = Path(__file__).resolve().parent
 CODEX_DIR = Path.home() / ".codex"
@@ -45,6 +48,7 @@ MOBILE_CONFIG_PATH = APP_DIR / "agent-deck-mobile.json"
 CALENDAR_FEED_PATH = APP_DIR / "calendar-feed-url.txt"
 PRIVATE_CONFIG_FILENAME = "agent-deck-private.json"
 PRIVATE_CONFIG_ENV = "AGENT_DECK_PRIVATE_CONFIG"
+DISMISSED_CURSOR_PATH = APP_DIR / "dismissed-cursor-chats.json"
 CURSOR_GLOBAL_DB = (
     Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
     / "Cursor"
@@ -62,6 +66,8 @@ USAGE_REFRESH_SECONDS = 15.0
 CALENDAR_REFRESH_SECONDS = 60.0
 IDE_FOCUS_REFRESH_SECONDS = 1.0
 CURSOR_ACTIVE_WINDOW_SECONDS = 180.0
+CURSOR_UNFINISHED_WINDOW_SECONDS = 2 * 60 * 60
+CURSOR_SIDEBAR_MAX_AGE = 6.0
 CONTROL_HOLD_SECONDS = 5.0
 SECOND_AGENT_PRESS_SECONDS = 6.0
 RECENT_CHROME_CONTROL_SECONDS = 30 * 60
@@ -249,6 +255,11 @@ current_thread_lock = threading.Lock()
 current_thread_id: str | None = None
 current_cursor_lock = threading.Lock()
 current_cursor_agent: dict[str, str] | None = None
+cursor_voice_lock = threading.Lock()
+cursor_sidebar_lock = threading.Lock()
+cursor_sidebar: tuple[float, dict[str, str]] = (0.0, {})
+dismissed_cursor_lock = threading.Lock()
+dismissed_cursor_ids: set[str] = set()
 selected_ide_lock = threading.Lock()
 selected_ide = "codex"
 button_lock = threading.Lock()
@@ -642,34 +653,80 @@ def thread_activity(
     )
 
 
-def load_cursor_threads(limit: int = DEFAULT_AGENT_KEY_COUNT) -> list[dict[str, Any]]:
-    """Read named, non-archived Cursor agent chats from Cursor's global state."""
+def load_dismissed_cursor_ids() -> None:
+    """Identify chats older versions auto-archived after a failed open."""
 
+    global dismissed_cursor_ids
+    try:
+        payload = json.loads(DISMISSED_CURSOR_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError):
+        return
+    if not isinstance(payload, list):
+        return
+    with dismissed_cursor_lock:
+        dismissed_cursor_ids = {
+            str(item) for item in payload if isinstance(item, str) and item
+        }
+
+
+def cursor_sidebar_worker() -> None:
+    """Keep Windows accessibility calls out of the deck's render loop."""
+    global cursor_sidebar
+    while True:
+        try:
+            with cursor_ui.automation() as client:
+                while True:
+                    statuses = cursor_ui.sidebar_statuses(
+                        client, application_windows({"cursor.exe"})
+                    )
+                    with cursor_sidebar_lock:
+                        cursor_sidebar = time.monotonic(), statuses
+                    time.sleep(STATE_REFRESH_SECONDS)
+        except Exception:
+            logger.exception("Could not read Cursor sidebar")
+            time.sleep(CURSOR_SIDEBAR_MAX_AGE)
+
+
+def cursor_sidebar_snapshot() -> dict[str, str]:
+    with cursor_sidebar_lock:
+        checked_at, statuses = cursor_sidebar
+    return statuses if time.monotonic() - checked_at < CURSOR_SIDEBAR_MAX_AGE else {}
+
+
+def load_cursor_threads(limit: int = DEFAULT_AGENT_KEY_COUNT) -> list[dict[str, Any]]:
+    """Merge Cursor's live sidebar with recent local chat metadata."""
     if not CURSOR_GLOBAL_DB.is_file():
         return []
+    sidebar = cursor_sidebar_snapshot()
+    # Older AgentDeck versions marked chats archived after a failed open. Only
+    # recover those rows when Cursor itself still lists them in the sidebar.
+    with dismissed_cursor_lock:
+        dismissed = json.dumps(list(dismissed_cursor_ids)) if sidebar else "[]"
     try:
         uri = f"{CURSOR_GLOBAL_DB.as_uri()}?mode=ro"
-        with sqlite3.connect(uri, uri=True, timeout=1.0) as connection:
+        with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as connection:
+            connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 """
-                SELECT h.composerId,
-                       json_extract(h.value, '$.name') AS name,
-                       COALESCE(
-                           json_extract(h.value, '$.hasBlockingPendingActions'), 0
-                       ) AS blocking,
-                       COALESCE(
-                           json_extract(h.value, '$.hasUnreadMessages'), 0
-                       ) AS unread,
-                       json_extract(
-                           h.value, '$.workspaceIdentifier.uri.fsPath'
-                       ) AS workspace_path,
-                       COALESCE(h.recency, h.createdAt, 0) AS recency_ms,
-                       COALESCE(h.checkpointAt, 0) AS checkpoint_ms,
-                       json_extract(d.value, '$.status') AS db_status
+                SELECT h.composerId, json_extract(h.value, '$.name') AS name,
+                       json_extract(h.value, '$.workspaceIdentifier.uri.fsPath') AS workspace,
+                       json_extract(h.value, '$.hasBlockingPendingActions') AS blocking,
+                       json_extract(h.value, '$.hasPendingPlan') AS plan,
+                       json_extract(h.value, '$.hasUnreadMessages') AS unread,
+                       json_extract(h.value, '$.unfinishedRunAt') AS unfinished,
+                       h.isArchived OR COALESCE(json_extract(h.value, '$.isArchived'), 0)
+                           AS archived,
+                       COALESCE(h.recency, h.createdAt, 0) AS recency,
+                       COALESCE(h.checkpointAt, 0) AS checkpoint,
+                       json_extract(d.value, '$.name', '$.status', '$.lastUpdatedAt',
+                                    '$.conversationCheckpointLastUpdatedAt', '$.unfinishedRunAt',
+                                    '$.hasBlockingPendingActions', '$.hasPendingPlan',
+                                    '$.hasUnreadMessages', '$.isArchived') AS data
                 FROM composerHeaders h
                 LEFT JOIN cursorDiskKV d ON d.key = 'composerData:' || h.composerId
                 WHERE h.isSubagent = 0
-                  AND h.isArchived = 0
+                  AND (NOT archived OR (h.composerId IN (SELECT value FROM json_each(?))
+                       AND json_extract(h.value, '$.archivedAt') IS NULL))
                   AND json_extract(h.value, '$.name') IS NOT NULL
                   AND MAX(COALESCE(h.recency, h.createdAt, 0),
                           COALESCE(h.checkpointAt, 0))
@@ -678,62 +735,78 @@ def load_cursor_threads(limit: int = DEFAULT_AGENT_KEY_COUNT) -> list[dict[str, 
                              COALESCE(h.checkpointAt, 0)) DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (dismissed, max(limit * 3, 40)),
             ).fetchall()
     except sqlite3.Error:
         logger.exception("Could not read Cursor agent chats")
         return []
 
     threads: list[dict[str, Any]] = []
+    title_counts: dict[str, int] = {}
     for row in rows:
+        # The header can lag a renamed chat or a new run by several minutes.
         (
-            composer_id,
-            name,
-            blocking,
-            unread,
-            workspace_path,
-            recency_ms,
-            checkpoint_ms,
-            db_status,
-        ) = row
-        checkpoint = int(checkpoint_ms or 0)
-        sort_ms = max(int(recency_ms or 0), checkpoint)
-        threads.append(
-            {
-                "id": str(composer_id),
-                "title": str(name),
-                "source": "cursor",
-                "workspace_path": str(workspace_path or ""),
-                "blocking": bool(blocking),
-                "unread": bool(unread),
-                "db_status": str(db_status or ""),
-                "checkpoint_ms": checkpoint,
-                "updated_ms": checkpoint or sort_ms,
-                "sort_ms": sort_ms,
-            }
-        )
-    return threads
+            name, status, updated, checkpoint, unfinished,
+            blocking, plan, unread, archived,
+        ) = json.loads(row["data"]) if row["data"] else [None] * 9
+        title = name if name in sidebar else row["name"]
+        title_counts[title] = title_counts.get(title, 0) + 1
+        checkpoint = max(int(checkpoint or 0), row["checkpoint"])
+        sort_ms = max(row["recency"], int(updated or 0), checkpoint)
+        threads.append({
+            "id": str(row["composerId"]),
+            "title": title,
+            "source": "cursor",
+            "workspace_path": str(row["workspace"] or ""),
+            "blocking": bool(row["blocking"] or blocking or row["plan"] or plan),
+            "unread": bool(row["unread"] or unread),
+            "db_status": str(status or ""),
+            "unfinished_ms": max(int(unfinished or 0), int(row["unfinished"] or 0)),
+            "checkpoint_ms": checkpoint,
+            "updated_ms": sort_ms,
+            "sort_ms": sort_ms,
+            "archived": bool(row["archived"] or archived),
+        })
+
+    visible = []
+    for thread in threads:
+        title = thread["title"]
+        live = sidebar.get(title) if title_counts[title] == 1 else None
+        if thread["archived"] and not live:
+            continue
+        thread["live_status"] = live
+        if live:
+            thread["unread"] = live == "unread"
+        visible.append(thread)
+    visible.sort(key=lambda item: item["sort_ms"], reverse=True)
+    return visible[:limit]
 
 
 def cursor_thread_activity(
     thread: dict[str, Any], now_ms: float | None = None
 ) -> tuple[str, int, bool, bool]:
-    """Classify a Cursor chat with the codex-style status vocabulary.
-
-    Cursor's persisted status lags behind reality, but the header checkpoint
-    keeps advancing while a run is in flight, so a fresh checkpoint that is
-    not yet marked completed means the agent is still working.
-    """
-
+    """Prefer Cursor's live state. Persisted generating runs can say 'aborted'."""
     current_ms = time.time() * 1000 if now_ms is None else now_ms
-    checkpoint_age = (current_ms - float(thread.get("checkpoint_ms") or 0)) / 1000
-    completed = str(thread.get("db_status") or "") == "completed"
-    running = checkpoint_age < CURSOR_ACTIVE_WINDOW_SECONDS and not completed
-    if thread.get("blocking"):
+    live = thread.get("live_status")
+    db_status = str(thread.get("db_status") or "").casefold()
+    checkpoint = int(thread.get("checkpoint_ms") or 0)
+    updated = int(thread.get("updated_ms") or checkpoint)
+    unfinished = int(thread.get("unfinished_ms") or 0)
+    fresh = updated > 0 and current_ms - updated < CURSOR_ACTIVE_WINDOW_SECONDS * 1000
+    ongoing = (
+        unfinished > 0
+        and current_ms - max(unfinished, checkpoint) < CURSOR_UNFINISHED_WINDOW_SECONDS * 1000
+    )
+    generating = db_status in {"generating", "running", "in_progress"}
+    if live in {"wait", "active"}:
+        status = live
+    elif live in {"done", "unread"}:
+        status = "done" if fresh or live == "unread" else "idle"
+    elif thread.get("blocking") or db_status in {"needs_attention", "waiting_for_input"}:
         status = "wait"
-    elif running:
+    elif ongoing or (fresh and (generating or (checkpoint and db_status != "completed"))):
         status = "active"
-    elif thread.get("unread") or completed:
+    elif thread.get("unread") or (db_status == "completed" and fresh):
         status = "done"
     else:
         status = "idle"
@@ -864,6 +937,7 @@ def render_key(
     highlighted: bool = False,
     key_size: int = 64,
     source: str = "codex",
+    blink_on: bool = False,
 ) -> Path:
     palette = {
         "active": ((24, 53, 72), (95, 200, 255)),
@@ -873,6 +947,8 @@ def render_key(
         "empty": ((5, 7, 10), (5, 7, 10)),
     }
     background, accent = palette[status]
+    if status == "wait" and blink_on:
+        background = (198, 15, 32)
     image = Image.new("RGB", (key_size, key_size), background)
     draw = ImageDraw.Draw(image)
     title_font, _status_font, _small_font, _usage_font = load_fonts(key_size)
@@ -2099,72 +2175,27 @@ exit 3
 
 
 def toggle_cursor_voice_input() -> None:
-    """Start Cursor voice input, or send the recording if it is already active."""
-
-    script = r"""
-$ordered = @()
-$agents = Get-AgentsWindow
-if ($null -ne $agents) { $ordered += $agents }
-foreach ($window in Get-CursorWindows) {
-    if ($null -ne $agents -and $window.Id -eq $agents.Id) { continue }
-    $ordered += $window
-}
-if ($ordered.Count -eq 0) { exit 2 }
-
-function Find-VoiceAction($window) {
-    $root = [System.Windows.Automation.AutomationElement]::FromHandle(
-        $window.MainWindowHandle
-    )
-    $targets = @(
-        @{ Name = 'Send voice input'; Action = 'sent' },
-        @{ Name = 'Start voice input'; Action = 'started' }
-    )
-    foreach ($target in $targets) {
-        $buttons = Find-ByControlType $root (
-            [System.Windows.Automation.ControlType]::Button
-        )
-        for ($index = 0; $index -lt $buttons.Count; $index++) {
-            $button = $buttons.Item($index)
-            if ($button.Current.Name -ne $target.Name) { continue }
-            if ($button.Current.IsOffscreen -or -not $button.Current.IsEnabled) {
-                continue
-            }
-            if (Invoke-Element $button -or Click-Element $button) {
-                return $target.Action
-            }
-        }
-    }
-    return $null
-}
-
-foreach ($window in $ordered) {
-    Set-CursorWindowForeground $window.MainWindowHandle
-    Start-Sleep -Milliseconds 150
-    $action = Find-VoiceAction $window
-    if ($null -ne $action) {
-        Write-Output $action
-        exit 0
-    }
-}
-
-# Fallback: Cursor's voice shortcut (toggle in editor; hold-to-talk in Agents).
-$focus = $ordered[0]
-Set-CursorWindowForeground $focus.MainWindowHandle
-Start-Sleep -Milliseconds 120
-[System.Windows.Forms.SendKeys]::SendWait('^m')
-Write-Output 'shortcut'
-exit 0
-"""
+    """Click Cursor's microphone or its recording-specific submit action."""
     remember_selected_ide("cursor")
-    outcome = run_cursor_uia_script(script, {})
-    if outcome == "sent":
-        logger.info("Ended Cursor voice input and submitted transcription")
-    elif outcome == "started":
-        logger.info("Started Cursor voice input")
-    elif outcome == "shortcut":
-        logger.info("Toggled Cursor voice input via Ctrl+M")
-    else:
-        logger.warning("Could not toggle Cursor voice input")
+    try:
+        with cursor_voice_lock, cursor_ui.automation() as client:
+            windows = application_windows({"cursor.exe"})
+            target = cursor_ui.find_voice_target(client, windows)
+            if not target or target[1] == "busy":
+                logger.warning("No ready Cursor voice action")
+                return
+            hwnd, action, _button = target
+            if ctypes.windll.user32.GetForegroundWindow() != hwnd:
+                if not focus_window(hwnd):
+                    logger.warning("Could not focus Cursor voice window")
+                    return
+                time.sleep(0.15)
+            if cursor_ui.click_voice_button(client, hwnd, action):
+                logger.info("Clicked Cursor voice action: %s", action)
+            else:
+                logger.warning("Cursor voice control changed or was obscured")
+    except Exception:
+        logger.exception("Could not toggle Cursor voice input")
 
 
 def toggle_dictation() -> None:
@@ -2277,6 +2308,7 @@ def archive_cursor_in_db(composer_id: str) -> bool:
             return False
         header = json.loads(row[0])
         header["isArchived"] = True
+        header["archivedAt"] = int(time.time() * 1000)
         connection.execute(
             """
             UPDATE composerHeaders
@@ -2700,9 +2732,15 @@ def run_cursor_uia_script(script: str, extra_env: dict[str, str]) -> str | None:
 def open_cursor_thread(thread_id: str, title: str, workspace_path: str) -> None:
     """Bring the given Cursor agent chat forward inside Cursor."""
 
-    acknowledge_cursor_completion(thread_id)
+    def opened(outcome: str) -> None:
+        acknowledge_cursor_completion(thread_id)
+        remember_current_cursor_agent(thread_id, title)
+        logger.info("Opened Cursor chat %s via %s", thread_id, outcome)
+
     remember_selected_ide("cursor")
-    remember_current_cursor_agent(thread_id, title)
+
+    # Cursor has no public open-by-id deeplink for local Agents chats. Select the
+    # chat by title in an open tab/list, then fall back to the Agents Window.
     script = r"""
 $title = [string]$env:AGENTDECK_CHAT_TITLE
 if (-not $title) { exit 5 }
@@ -2723,6 +2761,16 @@ foreach ($window in $ordered) {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle(
         $window.MainWindowHandle
     )
+    # Current Cursor exposes agent rows as sidebar buttons in the main window.
+    $byTitle = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, $title
+    )
+    $rows = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $byTitle) |
+        Where-Object { $_.Current.ClassName -match 'ui-sidebar-menu-button-trigger' })
+    if ($rows.Count -eq 1) {
+        Set-CursorWindowForeground $window.MainWindowHandle
+        if (Invoke-Element $rows[0]) { Write-Output "SIDEBAR"; exit 0 }
+    }
     $tabs = Find-ByControlType $root (
         [System.Windows.Automation.ControlType]::TabItem
     )
@@ -2775,7 +2823,7 @@ exit 4
         },
     )
     if outcome:
-        logger.info("Opened Cursor chat %s via %s", thread_id, outcome)
+        opened(outcome)
         return
 
     # Cold start: launch Cursor on the chat's workspace, then retry Agents Window.
@@ -2794,9 +2842,7 @@ exit 4
             },
         )
         if outcome:
-            logger.info(
-                "Opened Cursor chat %s via %s after launch", thread_id, outcome
-            )
+            opened(outcome)
             return
 
     if focus_running_application({"cursor.exe"}):
@@ -2887,17 +2933,8 @@ def newest_executable(candidates: list[Path]) -> Path | None:
     return max(existing, key=lambda path: path.stat().st_mtime)
 
 
-def focus_running_application(process_names: set[str]) -> bool:
-    class WindowPlacement(ctypes.Structure):
-        _fields_ = [
-            ("length", wintypes.UINT),
-            ("flags", wintypes.UINT),
-            ("show_command", wintypes.UINT),
-            ("minimum_position", wintypes.POINT),
-            ("maximum_position", wintypes.POINT),
-            ("normal_position", wintypes.RECT),
-        ]
-
+def application_windows(process_names: set[str]) -> list[int]:
+    """Visible top-level windows in Z order, with enabled windows first."""
     wanted = {name.casefold() for name in process_names}
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
@@ -2906,29 +2943,6 @@ def focus_running_application(process_names: set[str]) -> bool:
         ctypes.POINTER(wintypes.DWORD),
     ]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.IsIconic.argtypes = [wintypes.HWND]
-    user32.IsZoomed.argtypes = [wintypes.HWND]
-    user32.GetWindowPlacement.argtypes = [
-        wintypes.HWND,
-        ctypes.POINTER(WindowPlacement),
-    ]
-    user32.BringWindowToTop.argtypes = [wintypes.HWND]
-    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-    user32.SetFocus.argtypes = [wintypes.HWND]
-    user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
-    user32.keybd_event.argtypes = [
-        wintypes.BYTE,
-        wintypes.BYTE,
-        wintypes.DWORD,
-        ctypes.c_size_t,
-    ]
-    user32.AttachThreadInput.argtypes = [
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.BOOL,
-    ]
     kernel32.OpenProcess.argtypes = [
         wintypes.DWORD,
         wintypes.BOOL,
@@ -2982,12 +2996,55 @@ def focus_running_application(process_names: set[str]) -> bool:
         return True
 
     user32.EnumWindows(collect_window, 0)
-    if not candidates:
-        return False
-    hwnd = next(
-        (candidate for enabled, candidate in candidates if enabled),
-        candidates[0][1],
-    )
+    return [hwnd for _, hwnd in sorted(candidates, key=lambda item: not item[0])]
+
+
+def focus_running_application(process_names: set[str]) -> bool:
+    windows = application_windows(process_names)
+    return bool(windows) and focus_window(windows[0])
+
+
+def focus_window(hwnd: int) -> bool:
+    class WindowPlacement(ctypes.Structure):
+        _fields_ = [
+            ("length", wintypes.UINT),
+            ("flags", wintypes.UINT),
+            ("show_command", wintypes.UINT),
+            ("minimum_position", wintypes.POINT),
+            ("maximum_position", wintypes.POINT),
+            ("normal_position", wintypes.RECT),
+        ]
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsZoomed.argtypes = [wintypes.HWND]
+    user32.GetWindowPlacement.argtypes = [
+        wintypes.HWND,
+        ctypes.POINTER(WindowPlacement),
+    ]
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetFocus.argtypes = [wintypes.HWND]
+    user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+    user32.keybd_event.argtypes = [
+        wintypes.BYTE,
+        wintypes.BYTE,
+        wintypes.DWORD,
+        ctypes.c_size_t,
+    ]
+    user32.AttachThreadInput.argtypes = [
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.BOOL,
+    ]
     current_thread = kernel32.GetCurrentThreadId()
     target_thread = user32.GetWindowThreadProcessId(hwnd, None)
     foreground = user32.GetForegroundWindow()
@@ -3461,6 +3518,10 @@ def connect_device() -> Any | None:
     return None
 
 
+def approval_blink_on(now: float) -> bool:
+    return int(now * 2.5) % 2 == 0
+
+
 def led_worker(
     deck: Any,
     mode_state: dict[str, str],
@@ -3481,7 +3542,7 @@ def led_worker(
                 previous_mode = mode
 
             if mode == "approval":
-                color = (255, 0, 0) if int(time.monotonic() * 2.5) % 2 == 0 else (0, 0, 0)
+                color = (255, 0, 0) if approval_blink_on(time.monotonic()) else (0, 0, 0)
             elif mode == "control":
                 color = (80, 190, 255)
             elif mode == "solving":
@@ -3650,6 +3711,7 @@ def run_connected(deck: Any) -> None:
                     continue
 
                 thread = threads_by_key.get(key)
+                blink_on = False
                 if thread is None:
                     status = "empty"
                     source = "codex"
@@ -3703,10 +3765,13 @@ def run_connected(deck: Any) -> None:
                     )
                     statuses.append(status)
                     computer_control = computer_control or controlling
-                    animation = highlight_step if highlighted else 0
+                    if source == "cursor" and status == "wait":
+                        blink_on = approval_blink_on(now)
+                    animation = highlight_step if highlighted else int(blink_on)
                     signature = (
                         source,
                         thread_id,
+                        thread.get("title"),
                         status,
                         animation,
                         speed_bars,
@@ -3734,6 +3799,7 @@ def run_connected(deck: Any) -> None:
                         highlighted,
                         profile.key_size,
                         source,
+                        blink_on=blink_on,
                     )
                     result = deck.set_key_image(key, str(image_path))
                     if result not in (None, 0):
@@ -3759,6 +3825,8 @@ def main() -> None:
     logger.info("AgentDeck starting")
     restore_current_thread()
     restore_selected_ide()
+    load_dismissed_cursor_ids()
+    threading.Thread(target=cursor_sidebar_worker, daemon=True).start()
     start_mobile_server()
     while True:
         deck: Any | None = None
